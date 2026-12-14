@@ -100,7 +100,7 @@ Identity مسئول مدیریت حساب و نقش است. جدول مجوز و
 }
 ```
 
-برای درخواست‌های API با bearer token، سرآیند `Authorization: Bearer <access-token>` را بفرستید. در کلاینت‌های مرورگری هم می‌توان از کوکی Identity استفاده کرد.
+برای درخواست‌های API با bearer token، هدر `Authorization: Bearer <access-token>` را بفرستید. در کلاینت‌های مرورگری هم می‌توان از کوکی Identity استفاده کرد.
 
 ## ساختار پروژه
 
