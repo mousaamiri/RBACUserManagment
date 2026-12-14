@@ -26,6 +26,7 @@ git switch -c explore-v1.0.0 v1.0.0
 
 - .NET 10 SDK
 - ASP.NET Core Identity و EF Core
+- Swashbuckle برای Swagger UI و مستند API
 - SQLite
 
 ```powershell
@@ -33,6 +34,8 @@ dotnet run --project .\RbacUserManagement.Api
 ```
 
 در اولین اجرا، پایگاه دادهٔ مستقل `rbac-identity.db` ساخته می‌شود تا فایل دیتابیس آزمایشی نسخهٔ قبلی با ساختار Identity تداخل نکند. نمونه از `EnsureCreated` برای ساخت پایگاه دادهٔ تازه استفاده می‌کند؛ برای تغییرات بعدی و محیط واقعی، Migrationهای EF Core را تنظیم کنید.
+
+در محیط Development، Swagger UI از مسیر `/swagger` و سند OpenAPI از `/swagger/v1/swagger.json` در دسترس است. پس از ورود، bearer token را از دکمهٔ **Authorize** وارد کنید تا درخواست‌های محافظت‌شده را هم از همان صفحه اجرا کنید.
 
 ### ساخت حساب مدیر اولیه
 
