@@ -1,3 +1,5 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using RbacUserManagement.Api.Application;
 using RbacUserManagement.Api.Domain;
@@ -5,112 +7,155 @@ using RbacUserManagement.Api.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddDbContext<RbacDbContext>(options =>
-    options.UseSqlite(builder.Configuration.GetConnectionString("Rbac") ?? "Data Source=rbac.db"));
+    options.UseSqlite(builder.Configuration.GetConnectionString("Rbac") ?? "Data Source=rbac-identity.db"));
+builder.Services.AddIdentityApiEndpoints<ApplicationUser>(options =>
+    {
+        options.User.RequireUniqueEmail = true;
+        options.SignIn.RequireConfirmedEmail = false;
+    })
+    .AddRoles<ApplicationRole>()
+    .AddEntityFrameworkStores<RbacDbContext>();
+builder.Services.AddAuthorization();
 builder.Services.AddScoped<PermissionService>();
 
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
-    var db = scope.ServiceProvider.GetRequiredService<RbacDbContext>();
+    var services = scope.ServiceProvider;
+    var db = services.GetRequiredService<RbacDbContext>();
     await db.Database.EnsureCreatedAsync();
+
+    var email = app.Configuration["BootstrapAdmin:Email"];
+    var password = app.Configuration["BootstrapAdmin:Password"];
+    var userName = email;
+    if (!string.IsNullOrWhiteSpace(email) && !string.IsNullOrWhiteSpace(password) && !string.IsNullOrWhiteSpace(userName))
+    {
+        var userManager = services.GetRequiredService<UserManager<ApplicationUser>>();
+        var admin = await userManager.FindByEmailAsync(email);
+        if (admin is null)
+        {
+            admin = new ApplicationUser { UserName = userName, Email = email, EmailConfirmed = true };
+            var createResult = await userManager.CreateAsync(admin, password);
+            if (!createResult.Succeeded)
+                throw new InvalidOperationException($"Bootstrap admin could not be created: {string.Join(", ", createResult.Errors.Select(error => error.Code))}");
+        }
+
+        if (!await userManager.IsInRoleAsync(admin, "Admin"))
+        {
+            var roleResult = await userManager.AddToRoleAsync(admin, "Admin");
+            if (!roleResult.Succeeded)
+                throw new InvalidOperationException($"Bootstrap admin role could not be assigned: {string.Join(", ", roleResult.Errors.Select(error => error.Code))}");
+        }
+    }
 }
 
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapGet("/", () => Results.Ok(new { name = "RBAC User Management API", status = "running" }));
+app.MapGroup("/auth").MapIdentityApi<ApplicationUser>();
 
-static int? ActorId(HttpRequest request) => int.TryParse(request.Headers["X-Demo-UserId"], out var id) ? id : null;
-static async Task<IResult?> Demand(HttpRequest request, PermissionService permissions, string permission, CancellationToken ct)
+static string? ActorId(ClaimsPrincipal principal) => principal.FindFirstValue(ClaimTypes.NameIdentifier);
+static async Task<IResult?> Demand(ClaimsPrincipal principal, PermissionService permissions, string permission, CancellationToken ct)
 {
-    var actorId = ActorId(request);
+    var actorId = ActorId(principal);
     if (actorId is null) return Results.Unauthorized();
-    return await permissions.HasPermissionAsync(actorId.Value, permission, ct) ? null : Results.Forbid();
+    return await permissions.HasPermissionAsync(actorId, permission, ct) ? null : Results.Forbid();
 }
 
-var users = app.MapGroup("/api/users");
-users.MapGet("/", async (HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+var users = app.MapGroup("/api/users").RequireAuthorization();
+users.MapGet("/", async (HttpContext context, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "users.read", ct);
-    return denied ?? Results.Ok(await db.Users.Select(u => new { u.Id, u.UserName, u.Email, u.IsActive }).ToListAsync(ct));
+    var denied = await Demand(context.User, permissions, "users.read", ct);
+    return denied ?? Results.Ok(await db.Users.Select(user => new { user.Id, user.UserName, user.Email, user.IsActive }).ToListAsync(ct));
 });
-users.MapPost("/", async (CreateUser body, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+users.MapPost("/", async (CreateUser body, HttpContext context, UserManager<ApplicationUser> userManager, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "users.create", ct);
+    var denied = await Demand(context.User, permissions, "users.create", ct);
     if (denied is not null) return denied;
-    if (string.IsNullOrWhiteSpace(body.UserName) || string.IsNullOrWhiteSpace(body.Email)) return Results.BadRequest(new { message = "نام کاربری و ایمیل الزامی است." });
-    var user = new User { UserName = body.UserName.Trim(), Email = body.Email.Trim() };
-    db.Users.Add(user);
-    try { await db.SaveChangesAsync(ct); }
-    catch (DbUpdateException) { return Results.Conflict(new { message = "نام کاربری یا ایمیل تکراری است." }); }
+    var user = new ApplicationUser { UserName = body.Email.Trim(), Email = body.Email.Trim() };
+    var result = await userManager.CreateAsync(user, body.Password);
+    if (!result.Succeeded) return Results.BadRequest(new { errors = result.Errors.Select(error => new { error.Code, error.Description }) });
     return Results.Created($"/api/users/{user.Id}", new { user.Id, user.UserName, user.Email, user.IsActive });
 });
-users.MapPut("/{id:int}", async (int id, UpdateUser body, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+users.MapPut("/{id}", async (string id, UpdateUser body, HttpContext context, UserManager<ApplicationUser> userManager, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "users.update", ct);
+    var denied = await Demand(context.User, permissions, "users.update", ct);
     if (denied is not null) return denied;
-    var user = await db.Users.FindAsync([id], ct);
+    var user = await userManager.FindByIdAsync(id);
     if (user is null) return Results.NotFound();
-    if (!string.IsNullOrWhiteSpace(body.Email)) user.Email = body.Email.Trim();
-    if (body.IsActive is not null) user.IsActive = body.IsActive.Value;
-    try { await db.SaveChangesAsync(ct); }
-    catch (DbUpdateException) { return Results.Conflict(new { message = "ایمیل تکراری است." }); }
-    return Results.Ok(new { user.Id, user.UserName, user.Email, user.IsActive });
-});
-users.MapDelete("/{id:int}", async (int id, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
-{
-    var denied = await Demand(request, permissions, "users.delete", ct);
-    if (denied is not null) return denied;
-    var user = await db.Users.FindAsync([id], ct);
-    if (user is null) return Results.NotFound();
-    if (user.Id == ActorId(request)) return Results.BadRequest(new { message = "کاربر نمی‌تواند خودش را حذف کند." });
-    db.Users.Remove(user);
-    await db.SaveChangesAsync(ct);
-    return Results.NoContent();
-});
-users.MapPut("/{id:int}/roles/{roleId:int}", async (int id, int roleId, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
-{
-    var denied = await Demand(request, permissions, "roles.manage", ct);
-    if (denied is not null) return denied;
-    if (!await db.Users.AnyAsync(x => x.Id == id, ct) || !await db.Roles.AnyAsync(x => x.Id == roleId, ct)) return Results.NotFound();
-    if (!await db.UserRoles.AnyAsync(x => x.UserId == id && x.RoleId == roleId, ct))
+    if (!string.IsNullOrWhiteSpace(body.Email))
     {
-        db.UserRoles.Add(new UserRole { UserId = id, RoleId = roleId });
+        var emailResult = await userManager.SetEmailAsync(user, body.Email.Trim());
+        if (!emailResult.Succeeded) return Results.BadRequest(new { errors = emailResult.Errors.Select(error => new { error.Code, error.Description }) });
+        var nameResult = await userManager.SetUserNameAsync(user, body.Email.Trim());
+        if (!nameResult.Succeeded) return Results.BadRequest(new { errors = nameResult.Errors.Select(error => new { error.Code, error.Description }) });
+    }
+    if (body.IsActive is not null)
+    {
+        user.IsActive = body.IsActive.Value;
         await db.SaveChangesAsync(ct);
     }
-    return Results.NoContent();
+    return Results.Ok(new { user.Id, user.UserName, user.Email, user.IsActive });
 });
-users.MapDelete("/{id:int}/roles/{roleId:int}", async (int id, int roleId, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+users.MapDelete("/{id}", async (string id, HttpContext context, UserManager<ApplicationUser> userManager, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "roles.manage", ct);
+    var denied = await Demand(context.User, permissions, "users.delete", ct);
     if (denied is not null) return denied;
-    var link = await db.UserRoles.FindAsync([id, roleId], ct);
-    if (link is null) return Results.NotFound();
-    db.UserRoles.Remove(link);
-    await db.SaveChangesAsync(ct);
-    return Results.NoContent();
+    if (id == ActorId(context.User)) return Results.BadRequest(new { message = "A user cannot delete their own account." });
+    var user = await userManager.FindByIdAsync(id);
+    if (user is null) return Results.NotFound();
+    var result = await userManager.DeleteAsync(user);
+    return result.Succeeded ? Results.NoContent() : Results.BadRequest(new { errors = result.Errors.Select(error => new { error.Code, error.Description }) });
+});
+users.MapPut("/{id}/roles/{roleId}", async (string id, string roleId, HttpContext context, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, PermissionService permissions, CancellationToken ct) =>
+{
+    var denied = await Demand(context.User, permissions, "roles.manage", ct);
+    if (denied is not null) return denied;
+    var user = await userManager.FindByIdAsync(id);
+    var role = await roleManager.FindByIdAsync(roleId);
+    if (user is null || role is null) return Results.NotFound();
+    var result = await userManager.AddToRoleAsync(user, role.Name!);
+    return result.Succeeded ? Results.NoContent() : Results.Conflict(new { errors = result.Errors.Select(error => new { error.Code, error.Description }) });
+});
+users.MapDelete("/{id}/roles/{roleId}", async (string id, string roleId, HttpContext context, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, PermissionService permissions, CancellationToken ct) =>
+{
+    var denied = await Demand(context.User, permissions, "roles.manage", ct);
+    if (denied is not null) return denied;
+    var user = await userManager.FindByIdAsync(id);
+    var role = await roleManager.FindByIdAsync(roleId);
+    if (user is null || role is null) return Results.NotFound();
+    var result = await userManager.RemoveFromRoleAsync(user, role.Name!);
+    return result.Succeeded ? Results.NoContent() : Results.BadRequest(new { errors = result.Errors.Select(error => new { error.Code, error.Description }) });
 });
 
-var roles = app.MapGroup("/api/roles");
-roles.MapGet("/", async (HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+var roles = app.MapGroup("/api/roles").RequireAuthorization();
+roles.MapGet("/", async (HttpContext context, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "users.read", ct);
-    return denied ?? Results.Ok(await db.Roles.Select(r => new { r.Id, r.Name, r.Description, Permissions = r.RolePermissions.Select(p => p.Permission.Name) }).ToListAsync(ct));
+    var denied = await Demand(context.User, permissions, "users.read", ct);
+    return denied ?? Results.Ok(await db.Roles.Select(role => new
+    {
+        role.Id,
+        role.Name,
+        role.Description,
+        Permissions = role.RolePermissions.Select(link => link.Permission.Name)
+    }).ToListAsync(ct));
 });
-roles.MapPost("/", async (CreateRole body, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+roles.MapPost("/", async (CreateRole body, HttpContext context, RoleManager<ApplicationRole> roleManager, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "roles.manage", ct);
+    var denied = await Demand(context.User, permissions, "roles.manage", ct);
     if (denied is not null) return denied;
-    if (string.IsNullOrWhiteSpace(body.Name)) return Results.BadRequest(new { message = "نام نقش الزامی است." });
-    var role = new Role { Name = body.Name.Trim(), Description = body.Description?.Trim() };
-    db.Roles.Add(role);
-    try { await db.SaveChangesAsync(ct); }
-    catch (DbUpdateException) { return Results.Conflict(new { message = "این نقش قبلاً ثبت شده است." }); }
-    return Results.Created($"/api/roles/{role.Id}", new { role.Id, role.Name, role.Description });
+    var role = new ApplicationRole { Name = body.Name.Trim(), Description = body.Description?.Trim() };
+    var result = await roleManager.CreateAsync(role);
+    return result.Succeeded
+        ? Results.Created($"/api/roles/{role.Id}", new { role.Id, role.Name, role.Description })
+        : Results.Conflict(new { errors = result.Errors.Select(error => new { error.Code, error.Description }) });
 });
-roles.MapPut("/{id:int}/permissions/{permissionId:int}", async (int id, int permissionId, HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+roles.MapPut("/{id}/permissions/{permissionId:int}", async (string id, int permissionId, HttpContext context, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "roles.manage", ct);
+    var denied = await Demand(context.User, permissions, "roles.manage", ct);
     if (denied is not null) return denied;
-    if (!await db.Roles.AnyAsync(x => x.Id == id, ct) || !await db.Permissions.AnyAsync(x => x.Id == permissionId, ct)) return Results.NotFound();
-    if (!await db.RolePermissions.AnyAsync(x => x.RoleId == id && x.PermissionId == permissionId, ct))
+    if (!await db.Roles.AnyAsync(role => role.Id == id, ct) || !await db.Permissions.AnyAsync(permission => permission.Id == permissionId, ct)) return Results.NotFound();
+    if (!await db.RolePermissions.AnyAsync(link => link.RoleId == id && link.PermissionId == permissionId, ct))
     {
         db.RolePermissions.Add(new RolePermission { RoleId = id, PermissionId = permissionId });
         await db.SaveChangesAsync(ct);
@@ -118,14 +163,14 @@ roles.MapPut("/{id:int}/permissions/{permissionId:int}", async (int id, int perm
     return Results.NoContent();
 });
 
-app.MapGet("/api/permissions", async (HttpRequest request, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
+app.MapGet("/api/permissions", async (HttpContext context, RbacDbContext db, PermissionService permissions, CancellationToken ct) =>
 {
-    var denied = await Demand(request, permissions, "roles.manage", ct);
-    return denied ?? Results.Ok(await db.Permissions.Select(p => new { p.Id, p.Name, p.Description }).ToListAsync(ct));
-});
+    var denied = await Demand(context.User, permissions, "roles.manage", ct);
+    return denied ?? Results.Ok(await db.Permissions.Select(permission => new { permission.Id, permission.Name, permission.Description }).ToListAsync(ct));
+}).RequireAuthorization();
 
 app.Run();
 
-public sealed record CreateUser(string UserName, string Email);
+public sealed record CreateUser(string Email, string Password);
 public sealed record UpdateUser(string? Email, bool? IsActive);
 public sealed record CreateRole(string Name, string? Description);
