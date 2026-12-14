@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.OpenApi;
 using RbacUserManagement.Api.Application;
 using RbacUserManagement.Api.Domain;
 using RbacUserManagement.Api.Infrastructure;
@@ -17,8 +18,33 @@ builder.Services.AddIdentityApiEndpoints<ApplicationUser>(options =>
     .AddEntityFrameworkStores<RbacDbContext>();
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<PermissionService>();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "RBAC User Management API",
+        Version = "v1",
+        Description = "API مدیریت کاربران، نقش‌ها و مجوزها"
+    });
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "Identity access token",
+        Description = "توکن ورود Identity را وارد کنید."
+    });
+    options.OperationFilter<SwaggerAuthorizeOperationFilter>();
+});
 
 var app = builder.Build();
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(options =>
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "RBAC User Management API v1"));
+}
+
 using (var scope = app.Services.CreateScope())
 {
     var services = scope.ServiceProvider;
